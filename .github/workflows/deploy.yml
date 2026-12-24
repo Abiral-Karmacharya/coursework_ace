@@ -1,0 +1,126 @@
+name: Build and publish images
+
+on:
+  push:
+    branches: [deploy]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-images
+  cancel-in-progress: false
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # The build recipes are piped to Docker, so no Dockerfile lives in the repo.
+      - name: Build ace-node
+        run: |
+          docker buildx build --load -t ace-node:ci -f - node <<'RECIPE'
+          FROM node:22-bookworm AS deps
+          WORKDIR /app
+          COPY package.json package-lock.json ./
+          RUN npm ci --omit=dev
+
+          FROM node:22-bookworm-slim
+          WORKDIR /app
+          ENV NODE_ENV=production PORT=3000 HARBINGER=false \
+              DB_PATH=/data/ace.db MARSHAL_LOG_DIR=/marshal-logs
+          COPY --from=deps /app/node_modules ./node_modules
+          COPY package.json app.js ./
+          COPY controllers ./controllers
+          COPY db/db.js db/ace.sql ./db/
+          COPY middleware ./middleware
+          COPY routes ./routes
+          RUN mkdir -p /data /app/uploads /marshal-logs \
+              && chown node:node /data /app/uploads /marshal-logs
+          USER node
+          VOLUME ["/data", "/app/uploads"]
+          EXPOSE 3000
+          CMD ["node", "app.js"]
+          RECIPE
+
+      # VITE_API_LINK is built as a placeholder and filled in when the container starts.
+      - name: Build ace-react
+        run: |
+          docker buildx build --load -t ace-react:ci -f - react <<'RECIPE'
+          # syntax=docker/dockerfile:1
+          FROM node:22-bookworm-slim AS build
+          WORKDIR /app
+          COPY package.json package-lock.json ./
+          RUN npm ci
+          COPY . .
+          ENV VITE_API_LINK=__VITE_API_LINK__
+          RUN npm run build && grep -rq __VITE_API_LINK__ dist/assets
+
+          FROM nginx:stable-alpine
+          ENV PORT=5000
+          COPY --from=build /app/dist /usr/share/nginx/html
+          COPY <<'NGINX' /etc/nginx/templates/default.conf.template
+          server {
+            listen ${PORT};
+            root /usr/share/nginx/html;
+            location / {
+              try_files $uri $uri/ /index.html;
+            }
+          }
+          NGINX
+          COPY --chmod=755 <<'START' /docker-entrypoint.d/40-api-link.sh
+          #!/bin/sh
+          set -eu
+          if [ -z "${VITE_API_LINK:-}" ]; then
+            echo "VITE_API_LINK is required, e.g. -e VITE_API_LINK=http://localhost:3000" >&2
+            exit 1
+          fi
+          link=$(printf '%s' "${VITE_API_LINK%/}" | sed 's/[\\&|]/\\&/g')
+          find /usr/share/nginx/html/assets -name '*.js' -exec sed -i "s|__VITE_API_LINK__|$link|g" {} +
+          START
+          EXPOSE 5000
+          RECIPE
+
+      - name: Test the images
+        run: |
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs ace-node-ci || true
+              docker logs ace-react-ci || true
+            fi
+            docker rm -fv ace-node-ci ace-react-ci >/dev/null 2>&1 || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          get() { curl -fsS --retry 15 --retry-delay 1 --retry-all-errors "$1"; }
+
+          docker run -d --name ace-node-ci -p 127.0.0.1:13000:3000 ace-node:ci
+          docker run -d --name ace-react-ci -p 127.0.0.1:15000:5000 \
+            -e VITE_API_LINK=http://api.test:3000 ace-react:ci
+
+          get http://127.0.0.1:13000/health | grep '"success":true'
+          get http://127.0.0.1:13000/api/archives | grep '"success":true'
+          get http://127.0.0.1:15000/project/1 | grep 'id="root"'
+          docker exec ace-react-ci grep -rq http://api.test:3000 /usr/share/nginx/html/assets
+          if docker exec ace-react-ci grep -rq __VITE_API_LINK__ /usr/share/nginx/html/assets; then
+            echo "VITE_API_LINK placeholder was not replaced"
+            exit 1
+          fi
+
+      - name: Publish to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          for name in ace-node ace-react; do
+            for tag in latest "$GITHUB_SHA"; do
+              docker tag "$name:ci" "ghcr.io/$owner/$name:$tag"
+              docker push "ghcr.io/$owner/$name:$tag"
+            done
+          done
