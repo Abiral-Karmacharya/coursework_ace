@@ -1,7 +1,8 @@
 const path = require("path"),
   db = require(path.join(__dirname, "../db/db.js")),
   fs = require("fs"),
-  { execFile } = require("child_process");
+  { execFile } = require("child_process"),
+  { StringDecoder } = require("string_decoder");
 
 const MARSHAL_URL = (process.env.MARSHAL_URL || "http://localhost:9000").replace(/\/+$/, ""),
   MARSHAL_LOG_DIR =
@@ -390,46 +391,70 @@ function streamLogs(req, res) {
   const { projectId } = req.params,
     logPath = path.join(MARSHAL_LOG_DIR, `project_${projectId}.log`);
 
+  let fd = null;
+  try {
+    fd = fs.openSync(logPath, "r");
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
 
-  if (!fs.existsSync(logPath)) {
+  if (fd === null) {
     res.write(`data: [no log file found]\n\n`);
     res.end();
     return;
   }
 
-  const existing = fs.readFileSync(logPath, "utf8");
-  existing
-    .split("\n")
-    .filter(Boolean)
-    .forEach((line) => {
-      res.write(`data: ${line}\n\n`);
-    });
+  const decoder = new StringDecoder("utf8"),
+    buffer = Buffer.alloc(64 * 1024);
+  let watcher = null,
+    closed = false;
 
-  const watcher = fs.watch(logPath, () => {
-    const stream = fs.createReadStream(logPath, {
-      encoding: "utf8",
-      start: lastPos,
-    });
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    if (watcher) watcher.close();
+    fs.closeSync(fd);
+    res.end();
+  };
 
-    stream.on("data", (chunk) => {
-      chunk
+  // Synchronous, so two file events can never read the same part twice.
+  const sendNew = () => {
+    if (closed) return;
+    try {
+      // Marshal deletes the log on stop. The open file can still be read to its end.
+      const deleted = fs.fstatSync(fd).nlink === 0;
+      let text = "",
+        bytes;
+      while ((bytes = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+        text += decoder.write(buffer.subarray(0, bytes));
+      }
+      text
         .split("\n")
         .filter(Boolean)
         .forEach((line) => {
           res.write(`data: ${line}\n\n`);
         });
-      lastPos += Buffer.byteLength(chunk, "utf8");
-    });
-  });
+      if (deleted) close();
+    } catch (err) {
+      console.error(`Log stream failed for project ${projectId}:`, err.message);
+      close();
+    }
+  };
 
-  let lastPos = Buffer.byteLength(existing, "utf8");
-
-  req.on("close", () => {
-    watcher.close();
-  });
+  req.on("close", close);
+  try {
+    watcher = fs.watch(logPath, sendNew);
+    watcher.on("error", close);
+  } catch (err) {
+    // Deleted between opening and watching: send what is there, then finish.
+    sendNew();
+    return close();
+  }
+  sendNew();
 }
 
 function archiveProject(req, res) {
